@@ -9,14 +9,18 @@ import {
   Dumbbell,
   Flame,
   History,
+  Mountain,
   Play,
   RotateCcw,
   Save,
   Sparkles,
   Timer,
+  TrendingUp,
+  Upload,
 } from 'lucide-react';
 import { MOBILITY_FLOW_STEPS, resolveExerciseMetadata } from '../data/defaultPlan';
 import { formatSeconds } from '../hooks/useTimer';
+import { ParsedRunRecord, RunImportResult } from '../types/runs';
 import {
   DAY_ORDER,
   DayKey,
@@ -29,6 +33,14 @@ import {
   SessionCategory,
   TrainingPlan,
 } from '../types/training';
+import {
+  DRIFT_STATUS_LABEL,
+  getDriftStatus,
+  getZone2Status,
+  ZONE2_STATUS_LABEL,
+} from '../utils/runAnalyzer';
+import { formatDuration, formatPace } from '../utils/runParser';
+import { getDateISOForCurrentWeekDay } from '../utils/streaks';
 import { ExerciseVisual } from './ExerciseVisual';
 
 interface TodayTabProps {
@@ -38,6 +50,7 @@ interface TodayTabProps {
   onSelectDay: (day: DayKey) => void;
   logs: Record<string, DayWorkoutLog>;
   history: Record<string, ExerciseHistoryEntry>;
+  runs: ParsedRunRecord[];
   onUpdateExerciseLog: (dayKey: DayKey, exercise: Exercise, patch: Partial<ExerciseSessionLog>) => void;
   onToggleSet: (dayKey: DayKey, exercise: Exercise, setIndex: number) => void;
   onToggleMobilityComplete: (dayKey: DayKey) => void;
@@ -48,6 +61,8 @@ interface TodayTabProps {
   onStartHangboardPreset: (preset: 'maxhangs' | 'repeaters') => void;
   onStartMobilityTimer: () => void;
   onOpenGuidedPlayer: (startIndex: number) => void;
+  onImportRunFiles: (files: FileList | File[]) => Promise<RunImportResult>;
+  onLoadSampleGpx: () => Promise<RunImportResult>;
 }
 
 const EDGE_DEPTHS: HangboardEdgeDepth[] = ['20mm', '18mm', '15mm', 'Jug'];
@@ -88,6 +103,7 @@ export const TodayTab: React.FC<TodayTabProps> = ({
   onSelectDay,
   logs,
   history,
+  runs,
   onUpdateExerciseLog,
   onToggleSet,
   onToggleMobilityComplete,
@@ -98,13 +114,46 @@ export const TodayTab: React.FC<TodayTabProps> = ({
   onStartHangboardPreset,
   onStartMobilityTimer,
   onOpenGuidedPlayer,
+  onImportRunFiles,
+  onLoadSampleGpx,
 }) => {
   const [cuesOpen, setCuesOpen] = useState(true);
   const [mobilityGuideOpen, setMobilityGuideOpen] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [runToast, setRunToast] = useState<string | null>(null);
 
   const daySchedule = plan.days[selectedDay];
   const dayLog = logs[selectedDay];
+  const currentWeekDateISO = getDateISOForCurrentWeekDay(selectedDay);
+
+  const handleRunFilesPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const res = await onImportRunFiles(files);
+    e.target.value = '';
+    if (res.imported.length > 0) {
+      setRunToast(
+        `Imported ${res.imported.length} run${res.imported.length === 1 ? '' : 's'} and synced Distance/HR.`
+      );
+    } else if (res.duplicates.length > 0) {
+      setRunToast(`Already imported (${res.duplicates.join(', ')}).`);
+    } else if (res.failed.length > 0) {
+      setRunToast(`Import error: ${res.failed[0].reason}`);
+    }
+    window.setTimeout(() => setRunToast(null), 4000);
+  };
+
+  const handleSampleRunClick = async () => {
+    const res = await onLoadSampleGpx();
+    if (res.imported.length > 0) {
+      setRunToast(
+        `Loaded Sigulda sample GPX (${res.imported[0].distanceKm} km) & checked off Trail Run!`
+      );
+    } else if (res.duplicates.length > 0) {
+      setRunToast('Sample Latvia GPX linked to today’s Trail Run.');
+    }
+    window.setTimeout(() => setRunToast(null), 4000);
+  };
 
   const isDayDone = (key: DayKey) => {
     const schedule = plan.days[key];
@@ -274,6 +323,22 @@ export const TodayTab: React.FC<TodayTabProps> = ({
           const allSetsCompleted = completedSets.every(Boolean);
           const prevHistory = history[exercise.id];
           const metricMode = exercise.metricMode ?? 'bodyweight';
+          const linkedRun =
+            metricMode === 'distance_hr'
+              ? runs.find(
+                  (r) =>
+                    (r.linkedDayKey === selectedDay && r.linkedExerciseId === exercise.id) ||
+                    r.dateISO === currentWeekDateISO
+                ) ??
+                runs.find((r) => r.linkedDayKey === selectedDay || r.dayKey === selectedDay) ??
+                runs[0]
+              : undefined;
+          const isExactLink = Boolean(
+            linkedRun &&
+              (linkedRun.dateISO === currentWeekDateISO ||
+                (linkedRun.linkedDayKey === selectedDay &&
+                  linkedRun.linkedExerciseId === exercise.id))
+          );
 
           return (
             <article
@@ -522,6 +587,117 @@ export const TodayTab: React.FC<TodayTabProps> = ({
                   />
                 </label>
               </div>
+
+              {/* Strava GPX / TCX Importer & Run Telemetry (Trail Run Cards) */}
+              {metricMode === 'distance_hr' && (
+                <div
+                  data-testid={`trail-gpx-panel-${exercise.id}`}
+                  className="bg-obsidian/90 border border-borderSubtle rounded-xl p-3 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-alpineEmerald">
+                      Strava GPX / TCX Telemetry
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <label className="min-h-[44px] px-3 rounded-xl bg-glacier/15 border border-glacier/40 text-glacier hover:bg-glacier/25 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition">
+                        <Upload className="w-3.5 h-3.5 shrink-0" />
+                        <span>Import Strava GPX / TCX</span>
+                        <input
+                          type="file"
+                          accept=".gpx,.tcx,application/gpx+xml,application/xml,text/xml"
+                          multiple
+                          onChange={(e) => void handleRunFilesPicked(e)}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        data-testid={`today-sample-gpx-${exercise.id}`}
+                        onClick={() => void handleSampleRunClick()}
+                        className="min-h-[44px] px-2.5 rounded-xl bg-card border border-borderSubtle text-slate-200 hover:border-alpineEmerald/50 text-xs font-semibold transition"
+                      >
+                        Sample GPX
+                      </button>
+                    </div>
+                  </div>
+
+                  {runToast && (
+                    <div className="text-xs font-medium text-alpineEmerald bg-alpineEmerald/10 border border-alpineEmerald/30 rounded-lg px-2.5 py-1.5">
+                      {runToast}
+                    </div>
+                  )}
+
+                  {linkedRun && (
+                    <div
+                      data-testid={`today-run-telemetry-${exercise.id}`}
+                      className="space-y-1.5 pt-0.5"
+                    >
+                      <div className="text-[11px] text-slate-400 flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-slate-300">
+                          {isExactLink ? 'Synced run:' : 'Latest run:'} {linkedRun.name}
+                        </span>
+                        <span className="font-mono shrink-0">{linkedRun.dateISO}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <span className="px-2 py-1 rounded-lg bg-card border border-borderSubtle text-[11px] font-mono text-white">
+                          {linkedRun.distanceKm.toFixed(2)} km •{' '}
+                          {formatDuration(linkedRun.movingDurationSec)} (
+                          {formatPace(linkedRun.avgPaceSecPerKm)}/km)
+                        </span>
+                        <span className="px-2 py-1 rounded-lg bg-glacier/10 border border-glacier/30 text-[11px] font-mono text-glacier inline-flex items-center gap-1">
+                          <Mountain className="w-3 h-3" />+{linkedRun.elevationGainM} m
+                        </span>
+                        {linkedRun.efficiencyFactor !== undefined && (
+                          <span className="px-2 py-1 rounded-lg bg-card border border-glacier/30 text-[11px] font-mono text-glacier inline-flex items-center gap-1">
+                            <TrendingUp className="w-3 h-3" />
+                            EF {linkedRun.efficiencyFactor.toFixed(2)}
+                          </span>
+                        )}
+                        {(() => {
+                          const z2Status = getZone2Status(linkedRun);
+                          if (z2Status === 'no-hr' || linkedRun.avgHr === undefined) return null;
+                          const badgeTone =
+                            z2Status === 'zone2'
+                              ? 'bg-alpineEmerald/15 border-alpineEmerald/40 text-alpineEmerald'
+                              : z2Status === 'gray'
+                                ? 'bg-summit/15 border-summit/40 text-summit'
+                                : 'bg-slate-800 border-slate-600 text-slate-300';
+                          return (
+                            <span
+                              className={`px-2 py-1 rounded-lg border text-[11px] font-mono ${badgeTone}`}
+                            >
+                              {linkedRun.avgHr} bpm • {ZONE2_STATUS_LABEL[z2Status]}
+                            </span>
+                          );
+                        })()}
+                        {(() => {
+                          const driftStatus = getDriftStatus(linkedRun);
+                          if (
+                            (driftStatus !== 'strong' && driftStatus !== 'drift') ||
+                            linkedRun.decouplingPct === undefined
+                          ) {
+                            return null;
+                          }
+                          const sign = linkedRun.decouplingPct > 0 ? '+' : '';
+                          return (
+                            <span
+                              className={`px-2 py-1 rounded-lg border text-[11px] font-mono ${
+                                driftStatus === 'strong'
+                                  ? 'bg-alpineEmerald/15 border-alpineEmerald/40 text-alpineEmerald'
+                                  : 'bg-summit/15 border-summit/40 text-summit'
+                              }`}
+                            >
+                              {sign}
+                              {linkedRun.decouplingPct.toFixed(1)}% •{' '}
+                              {DRIFT_STATUS_LABEL[driftStatus]}
+                            </span>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Expandable Form Guide Diagram + PubMed & Biomechanics Panel */}
               <ExerciseVisual

@@ -17,6 +17,8 @@ export const STORAGE_KEYS = {
   HISTORY: 'alpineprep_history_v1',
   ROADMAP: 'alpineprep_roadmap_v1',
   HANGBOARD: 'alpineprep_hangboard_v1',
+  RUNS: 'alpineprep_runs_v1',
+  PUSH_PREFS: 'alpineprep_push_prefs_v1',
 } as const;
 
 export const ATHLETE_PROFILE = {

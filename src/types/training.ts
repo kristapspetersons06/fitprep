@@ -155,6 +155,7 @@ export interface AppBackupData {
   logs: Record<string, DayWorkoutLog>;
   history: Record<string, ExerciseHistoryEntry>;
   roadmap: RoadmapProgress;
+  runs?: import('./runs').ParsedRunRecord[];
 }
 
 export type TabId = 'today' | 'timers' | 'week' | 'roadmap' | 'coach';

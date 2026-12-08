@@ -53,6 +53,8 @@ export interface DayWorkoutLog {
 | `alpineprep_history_v1` | `Record<string, ExerciseHistoryEntry>` | Previous session load, edge depth & notes for progressive overload |
 | `alpineprep_roadmap_v1` | `{ activePhaseId: string; completedMilestones: string[] }` | Selected 2028 periodization phase and checked milestones |
 | `alpineprep_hangboard_v1` | `HangboardConfig` | Saved repeater/MaxHang timer settings (`hangSec`, `restSec`, `reps`, `sets`, `prepSec`, `setRestSec`) |
+| `alpineprep_runs_v1` | `ParsedRunRecord[]` | Parsed Strava `.gpx`/`.tcx` telemetry (distance, pace, Minetti GAP, EF, decoupling %, elevation, Zone 2 %) |
+| `alpineprep_push_prefs_v1` | `ReminderPrefs` | Local notification toggles, preferred `08:00` / `19:00` times, timezone (`Europe/Riga`), and push endpoint |
 
 ## 5. Guided Player, Streaks & Phase Rules
 - **Crimpd-Style Guided Exercise Player (`src/components/ActiveExerciseModal.tsx`):** Full-screen player launched from **"Start Guided Session"** or any card **"Start"** button in `TodayTab.tsx`. Features segmented progress bar, `Prev`/`Next`/`Minimize`, `.webp` diagram + collapsible PubMed drawer, auto-starting rest countdown on set completion (`+15s`, `Skip Rest`), embedded multi-phase Hangboard/Mobility timer, Edge-Depth selector, Quick Load Stepper, and Post-Session RPE (`1–10`) Workload calculator (`Duration × RPE` AU).
@@ -67,3 +69,11 @@ export interface DayWorkoutLog {
 - **Alpine Dark Palette:** `#0B0F14` obsidian background, `#151C24` elevated cards, `#0F151D` diagram backdrop, `#38BDF8` glacier cyan, `#F59E0B` summit amber, `#10B981` emerald.
 - **Touch Ergonomics:** Every interactive button, checkbox, stepper, and input enforces `min-h-[44px]` (`44px × 44px` minimum tap target).
 - **Hardware Timer Rules:** Web Audio API synthesis, `navigator.vibrate()`, and `navigator.wakeLock.request('screen')`.
+
+## 7. Strava GPX/TCX Run Lab & Scheduled Web Push (`08:00` & `19:00`)
+- **Offline GPX / TCX Engine (`src/types/runs.ts`, `src/utils/runParser.ts`, `src/utils/runAnalyzer.ts`):**
+  - 100% browser-based XML parsing (`DOMParser`), deduplicating by `startTimestamp` + `distanceKm`, computing Minetti grade-adjusted speed/pace, Efficiency Factor ($EF$), ≥40-min first/second-half Cardiac Drift (`< 5%` **Strong Aerobic Base** vs. `≥ 5%` **Aerobic Drift Detected**), Zone 2 audit (`135–152 bpm`), phase-scaled vertical tracking, `≤ +10%/week` volume cap, and a built-in Sigulda sample GPX generator.
+  - Auto-links imported runs into `alpineprep_logs_v1` (ticks Trail Run sets, populates `Distance (km)` and `Avg HR (bpm)`) and `alpineprep_runs_v1` (included in JSON backup export/import).
+- **Custom Service Worker & Push Architecture (`src/sw.ts`, `api/`, `vercel.json`):**
+  - `vite-plugin-pwa` uses `strategies: 'injectManifest'` (`src/sw.ts`) so Workbox still precaches all offline bundles + `.webp` diagrams while handling `push` and `notificationclick` (`/?tab=today`).
+  - Optional serverless push (`api/push/{subscribe,sync,test}.ts` + `api/cron/{morning,evening,dispatch}.ts`, `0 6 * * *` and `0 17 * * *` in `vercel.json`) backed by Upstash Redis REST & `web-push`. Required optional env vars: `VITE_VAPID_PUBLIC_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `CRON_SECRET`. All client sync/subscribe calls fail softly offline or when env vars are unset.

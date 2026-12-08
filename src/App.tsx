@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Bell,
+  BellRing,
   Bot,
   Calendar,
   Dumbbell,
@@ -28,6 +30,8 @@ import {
 } from './data/defaultPlan';
 import { useLocalStorage } from './hooks/useLocalStorage';
 import { formatSeconds, useTimer } from './hooks/useTimer';
+import { PushSnapshot, ReminderPrefs } from './types/push';
+import { ParsedRunRecord, RunImportResult } from './types/runs';
 import {
   AppBackupData,
   DAY_ORDER,
@@ -40,16 +44,41 @@ import {
   TabId,
   TrainingPlan,
 } from './types/training';
+import { DEFAULT_REMINDER_PREFS, scheduleSnapshotSync } from './utils/pushNotifications';
+import {
+  formatDuration,
+  formatPace,
+  generateSampleLatviaGpx,
+  isDuplicateRun,
+  parseRunFiles,
+  parseRunFileText,
+  SAMPLE_GPX_FILE_NAME,
+} from './utils/runParser';
 import {
   computeStreaksAndCalendar,
   getDateISOForCurrentWeekDay,
   toLocalDateISO,
 } from './utils/streaks';
 
+const VALID_TABS: TabId[] = ['today', 'timers', 'week', 'roadmap', 'coach'];
+
 function getTodayDayKey(): DayKey {
   const dayIndex = new Date().getDay();
   const map: DayKey[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
   return map[dayIndex] ?? 'mon';
+}
+
+function getInitialTab(): TabId {
+  if (typeof window === 'undefined') return 'today';
+  try {
+    const param = new URLSearchParams(window.location.search).get('tab');
+    if (param && VALID_TABS.includes(param as TabId)) {
+      return param as TabId;
+    }
+  } catch {
+    // Ignore URL errors
+  }
+  return 'today';
 }
 
 function getInitialSelectedDay(todayKey: DayKey): DayKey {
@@ -81,7 +110,7 @@ function buildEmptyExerciseLog(exercise: Exercise, dateISO: string): ExerciseSes
 
 export function App() {
   const todayAutoKey = useMemo(() => getTodayDayKey(), []);
-  const [activeTab, setActiveTab] = useState<TabId>('today');
+  const [activeTab, setActiveTab] = useState<TabId>(getInitialTab);
   const [selectedDay, setSelectedDayState] = useState<DayKey>(() =>
     getInitialSelectedDay(todayAutoKey)
   );
@@ -128,6 +157,11 @@ export function App() {
   const [roadmap, setRoadmap] = useLocalStorage<RoadmapProgress>(
     STORAGE_KEYS.ROADMAP,
     DEFAULT_ROADMAP_PROGRESS
+  );
+  const [runs, setRuns] = useLocalStorage<ParsedRunRecord[]>(STORAGE_KEYS.RUNS, []);
+  const [reminderPrefs, setReminderPrefs] = useLocalStorage<ReminderPrefs>(
+    STORAGE_KEYS.PUSH_PREFS,
+    DEFAULT_REMINDER_PREFS
   );
 
   const timer = useTimer();
@@ -361,11 +395,262 @@ export function App() {
     setPlan(newPlan);
   };
 
+  const linkRunToWorkoutLogs = React.useCallback(
+    (run: ParsedRunRecord, preferredDayKey?: DayKey) => {
+      const candidateDays: DayKey[] = [];
+      const order: (DayKey | undefined)[] = [
+        preferredDayKey,
+        run.dayKey,
+        selectedDay,
+        'tue',
+        'sat',
+        ...DAY_ORDER,
+      ];
+      for (const dk of order) {
+        if (dk && !candidateDays.includes(dk)) {
+          candidateDays.push(dk);
+        }
+      }
+
+      let targetDayKey: DayKey = candidateDays[0] ?? 'tue';
+      let targetExercise: Exercise | undefined;
+
+      for (const dk of candidateDays) {
+        const match = plan.days[dk]?.exercises.find((ex) => ex.metricMode === 'distance_hr');
+        if (match) {
+          targetDayKey = dk;
+          targetExercise = match;
+          break;
+        }
+      }
+
+      if (!targetExercise) {
+        return {
+          linkedDayKey: targetDayKey,
+          linkedDateISO: run.dateISO,
+          linkedExerciseId: undefined as string | undefined,
+          dayLabel: plan.days[targetDayKey]?.dayLabel ?? targetDayKey,
+        };
+      }
+
+      const ex = targetExercise;
+      const summaryParts = [
+        `GPX ${formatDuration(run.movingDurationSec)}`,
+        `+${run.elevationGainM} m`,
+        `Pace ${formatPace(run.avgPaceSecPerKm)}/km`,
+      ];
+      if (run.efficiencyFactor !== undefined) {
+        summaryParts.push(`EF ${run.efficiencyFactor.toFixed(2)}`);
+      }
+      if (run.decouplingPct !== undefined) {
+        summaryParts.push(`Drift ${run.decouplingPct.toFixed(1)}%`);
+      }
+      const autoNote = summaryParts.join(' • ');
+
+      const currentWeekDateISO = getDateISOForCurrentWeekDay(targetDayKey);
+
+      setLogs((prev) => {
+        const baseDateLog: DayWorkoutLog = prev[run.dateISO] ??
+          (run.dateISO === currentWeekDateISO ? prev[targetDayKey] : undefined) ?? {
+            dayKey: targetDayKey,
+            dateISO: run.dateISO,
+            mobilityCompleted: false,
+            exercises: {},
+          };
+
+        const existingDateEx =
+          baseDateLog.exercises[ex.id] ?? buildEmptyExerciseLog(ex, run.dateISO);
+
+        const nextDateLog: DayWorkoutLog = {
+          ...baseDateLog,
+          dayKey: targetDayKey,
+          dateISO: run.dateISO,
+          exercises: {
+            ...baseDateLog.exercises,
+            [ex.id]: {
+              ...existingDateEx,
+              completedSets: Array(ex.sets).fill(true),
+              distanceKm: String(run.distanceKm),
+              avgHr: run.avgHr !== undefined ? String(run.avgHr) : existingDateEx.avgHr,
+              note: existingDateEx.note?.trim() ? existingDateEx.note : autoNote,
+              updatedAt: run.dateISO,
+            },
+          },
+        };
+
+        const nextLogs: Record<string, DayWorkoutLog> = {
+          ...prev,
+          [run.dateISO]: nextDateLog,
+        };
+
+        const existingWeekdayLog = prev[targetDayKey];
+        const shouldSyncWeekdayKey =
+          Boolean(preferredDayKey) ||
+          run.dateISO === currentWeekDateISO ||
+          !existingWeekdayLog?.dateISO ||
+          run.dateISO >= existingWeekdayLog.dateISO;
+
+        if (shouldSyncWeekdayKey) {
+          nextLogs[targetDayKey] = nextDateLog;
+        }
+
+        return nextLogs;
+      });
+
+      setHistory((prev) => {
+        const prevEntry = prev[ex.id];
+        if (prevEntry && prevEntry.lastUpdatedAt > run.dateISO && !preferredDayKey) {
+          return prev;
+        }
+        const parts = [`${run.distanceKm} km`];
+        if (run.avgHr !== undefined) parts.push(`Avg ${run.avgHr} bpm`);
+        return {
+          ...prev,
+          [ex.id]: {
+            exerciseId: ex.id,
+            lastLoadLabel: parts.join(' • '),
+            lastNote: autoNote,
+            lastUpdatedAt: run.dateISO,
+            distanceKm: String(run.distanceKm),
+            avgHr: run.avgHr !== undefined ? String(run.avgHr) : prevEntry?.avgHr,
+          },
+        };
+      });
+
+      return {
+        linkedDayKey: targetDayKey,
+        linkedDateISO: run.dateISO,
+        linkedExerciseId: ex.id,
+        dayLabel: plan.days[targetDayKey]?.dayLabel ?? targetDayKey,
+      };
+    },
+    [plan, selectedDay, setHistory, setLogs]
+  );
+
+  const handleImportRunFiles = React.useCallback(
+    async (fileList: FileList | File[], preferredDayKey?: DayKey): Promise<RunImportResult> => {
+      const files = Array.from(fileList);
+      if (files.length === 0) {
+        return { imported: [], duplicates: [], failed: [], linked: [] };
+      }
+
+      const outcome = await parseRunFiles(files, runs);
+      const imported: ParsedRunRecord[] = [];
+      const linked: { fileName: string; dayLabel: string; dateISO: string }[] = [];
+
+      for (const rec of outcome.records) {
+        const link = linkRunToWorkoutLogs(rec, preferredDayKey);
+        const enriched: ParsedRunRecord = {
+          ...rec,
+          linkedDayKey: link.linkedDayKey,
+          linkedDateISO: link.linkedDateISO,
+          linkedExerciseId: link.linkedExerciseId,
+        };
+        imported.push(enriched);
+        linked.push({
+          fileName: rec.fileName,
+          dayLabel: link.dayLabel,
+          dateISO: link.linkedDateISO,
+        });
+      }
+
+      if (imported.length > 0) {
+        setRuns((prev) =>
+          [...imported, ...prev].sort(
+            (a, b) => Date.parse(b.startTimestamp) - Date.parse(a.startTimestamp)
+          )
+        );
+      }
+
+      return {
+        imported,
+        duplicates: outcome.duplicates,
+        failed: outcome.failed,
+        linked,
+      };
+    },
+    [linkRunToWorkoutLogs, runs, setRuns]
+  );
+
+  const handleLoadSampleGpx = React.useCallback(
+    async (preferredDayKey?: DayKey): Promise<RunImportResult> => {
+      const todayHasTrail = plan.days[todayAutoKey]?.exercises.some(
+        (ex) => ex.metricMode === 'distance_hr'
+      );
+      const sampleDayKey: DayKey =
+        preferredDayKey ?? (todayHasTrail ? todayAutoKey : 'tue');
+      const targetISO = getDateISOForCurrentWeekDay(sampleDayKey);
+      const [y, m, d] = targetISO.split('-').map((v) => Number.parseInt(v, 10));
+      const sampleDate =
+        Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)
+          ? new Date(y, m - 1, d)
+          : new Date();
+
+      const xml = generateSampleLatviaGpx(sampleDate);
+      const parsed = parseRunFileText(xml, SAMPLE_GPX_FILE_NAME);
+      const existingMatch = runs.find((r) => isDuplicateRun(r, parsed));
+
+      if (existingMatch) {
+        const link = linkRunToWorkoutLogs(existingMatch, sampleDayKey);
+        return {
+          imported: [],
+          duplicates: [SAMPLE_GPX_FILE_NAME],
+          failed: [],
+          linked: [
+            {
+              fileName: existingMatch.fileName,
+              dayLabel: link.dayLabel,
+              dateISO: link.linkedDateISO,
+            },
+          ],
+        };
+      }
+
+      const link = linkRunToWorkoutLogs(parsed, sampleDayKey);
+      const enriched: ParsedRunRecord = {
+        ...parsed,
+        linkedDayKey: link.linkedDayKey,
+        linkedDateISO: link.linkedDateISO,
+        linkedExerciseId: link.linkedExerciseId,
+      };
+
+      setRuns((prev) =>
+        [enriched, ...prev].sort(
+          (a, b) => Date.parse(b.startTimestamp) - Date.parse(a.startTimestamp)
+        )
+      );
+
+      return {
+        imported: [enriched],
+        duplicates: [],
+        failed: [],
+        linked: [
+          {
+            fileName: enriched.fileName,
+            dayLabel: link.dayLabel,
+            dateISO: link.linkedDateISO,
+          },
+        ],
+      };
+    },
+    [linkRunToWorkoutLogs, plan, runs, setRuns, todayAutoKey]
+  );
+
+  const handleDeleteRun = React.useCallback(
+    (runId: string) => {
+      setRuns((prev) => prev.filter((r) => r.id !== runId));
+    },
+    [setRuns]
+  );
+
   const handleImportBackup = (backup: AppBackupData) => {
     setPlan(backup.plan);
     setLogs(backup.logs);
     setHistory(backup.history);
     setRoadmap(backup.roadmap);
+    if (Array.isArray(backup.runs)) {
+      setRuns(backup.runs);
+    }
   };
 
   const handleResetDefaults = () => {
@@ -373,12 +658,73 @@ export function App() {
     setLogs({});
     setHistory(DEFAULT_EXERCISE_HISTORY);
     setRoadmap(DEFAULT_ROADMAP_PROGRESS);
+    setRuns([]);
   };
 
   const handleJumpToDay = (dayKey: DayKey) => {
     setSelectedDay(dayKey);
     setActiveTab('today');
   };
+
+  const { morningBriefing, remainingItems, weekPlan } = useMemo(() => {
+    const todaySched = plan.days[todayAutoKey];
+    const todayLog = logs[todayAutoKey];
+    const remaining: string[] = [];
+
+    for (const ex of todaySched.exercises) {
+      const doneCount = todayLog?.exercises[ex.id]?.completedSets.filter(Boolean).length ?? 0;
+      if (doneCount < ex.sets) {
+        remaining.push(`${ex.name} (${doneCount}/${ex.sets})`);
+      }
+    }
+    if (!todayLog?.mobilityCompleted) {
+      remaining.push('10-Min Daily Mobility');
+    }
+
+    const planMap = DAY_ORDER.reduce((acc, k) => {
+      const d = plan.days[k];
+      acc[k] = `${d.title} (${d.durationMinutes}m)`;
+      return acc;
+    }, {} as Record<DayKey, string>);
+
+    return {
+      morningBriefing: `${todaySched.title} (${todaySched.durationMinutes}m)`,
+      remainingItems: remaining,
+      weekPlan: planMap,
+    };
+  }, [logs, plan, todayAutoKey]);
+
+  React.useEffect(() => {
+    if (!reminderPrefs.enabled || !reminderPrefs.endpoint) return;
+    const sanitizedPrefs: ReminderPrefs = {
+      ...reminderPrefs,
+      lastSyncedAt: undefined,
+    };
+    const snapshot: PushSnapshot = {
+      endpoint: reminderPrefs.endpoint,
+      date: toLocalDateISO(new Date()),
+      dayLabel: plan.days[todayAutoKey].dayLabel,
+      morningBriefing,
+      remainingItems,
+      streakWeeks: streakSummary.weeklyStreak,
+      reminderPrefs: sanitizedPrefs,
+      weekPlan,
+    };
+    scheduleSnapshotSync(snapshot, (iso) => {
+      setReminderPrefs((prev) =>
+        prev.lastSyncedAt === iso ? prev : { ...prev, lastSyncedAt: iso }
+      );
+    });
+  }, [
+    reminderPrefs,
+    plan,
+    todayAutoKey,
+    morningBriefing,
+    remainingItems,
+    streakSummary.weeklyStreak,
+    weekPlan,
+    setReminderPrefs,
+  ]);
 
   const showFloatingMiniTimer =
     (timer.state.status === 'running' || timer.state.status === 'paused') &&
@@ -435,21 +781,45 @@ export function App() {
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setTimerDrawerOpen(true)}
-              aria-label="Open Quick Timer Drawer"
-              className={`min-h-[44px] min-w-[44px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-mono font-bold transition shrink-0 ${
-                timer.state.status === 'running'
-                  ? 'bg-summit/20 border-summit/50 text-summit'
-                  : 'bg-card border-borderSubtle text-slate-300 hover:border-glacier/50'
-              }`}
-            >
-              <TimerIcon className="w-4 h-4" />
-              {timer.state.status === 'running' && (
-                <span>{formatSeconds(timer.state.secondsLeft)}</span>
-              )}
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="header-push-bell"
+                onClick={() => setActiveTab('coach')}
+                aria-label={
+                  reminderPrefs.enabled
+                    ? 'Daily push reminders enabled — manage in Coach tab'
+                    : 'Configure daily 08:00 and 19:00 push reminders'
+                }
+                className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center transition ${
+                  reminderPrefs.enabled
+                    ? 'bg-alpineEmerald/15 border-alpineEmerald/40 text-alpineEmerald'
+                    : 'bg-card border-borderSubtle text-slate-300 hover:border-glacier/50'
+                }`}
+              >
+                {reminderPrefs.enabled ? (
+                  <BellRing className="w-4 h-4" />
+                ) : (
+                  <Bell className="w-4 h-4" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTimerDrawerOpen(true)}
+                aria-label="Open Quick Timer Drawer"
+                className={`min-h-[44px] min-w-[44px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-mono font-bold transition shrink-0 ${
+                  timer.state.status === 'running'
+                    ? 'bg-summit/20 border-summit/50 text-summit'
+                    : 'bg-card border-borderSubtle text-slate-300 hover:border-glacier/50'
+                }`}
+              >
+                <TimerIcon className="w-4 h-4" />
+                {timer.state.status === 'running' && (
+                  <span>{formatSeconds(timer.state.secondsLeft)}</span>
+                )}
+              </button>
+            </div>
           </div>
         </header>
 
@@ -463,6 +833,7 @@ export function App() {
               onSelectDay={setSelectedDay}
               logs={logs}
               history={history}
+              runs={runs}
               onUpdateExerciseLog={handleUpdateExerciseLog}
               onToggleSet={handleToggleSet}
               onToggleMobilityComplete={handleToggleMobilityComplete}
@@ -475,6 +846,8 @@ export function App() {
               onOpenGuidedPlayer={(idx) =>
                 setPlayerState({ open: true, initialStepIndex: idx })
               }
+              onImportRunFiles={(files) => handleImportRunFiles(files, selectedDay)}
+              onLoadSampleGpx={() => handleLoadSampleGpx(selectedDay)}
             />
           )}
 
@@ -493,7 +866,12 @@ export function App() {
               plan={plan}
               todayAutoKey={todayAutoKey}
               streakSummary={streakSummary}
+              runs={runs}
+              activePhaseId={roadmap.activePhaseId}
               onJumpToDay={handleJumpToDay}
+              onImportRunFiles={(files) => handleImportRunFiles(files)}
+              onLoadSampleGpx={() => handleLoadSampleGpx()}
+              onDeleteRun={handleDeleteRun}
             />
           )}
 
@@ -512,6 +890,11 @@ export function App() {
               logs={logs}
               history={history}
               roadmap={roadmap}
+              runs={runs}
+              reminderPrefs={reminderPrefs}
+              morningBriefingPreview={morningBriefing}
+              eveningRemainingPreview={remainingItems}
+              onUpdateReminderPrefs={setReminderPrefs}
               onImportPlan={handleImportPlan}
               onImportBackup={handleImportBackup}
               onResetDefaults={handleResetDefaults}

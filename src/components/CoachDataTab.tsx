@@ -1,12 +1,19 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
+  BellOff,
+  BellRing,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   Download,
   FileJson,
   RefreshCw,
+  Send,
+  Smartphone,
   Upload,
   UserCheck,
 } from 'lucide-react';
@@ -15,6 +22,8 @@ import {
   ATHLETE_PROFILE,
   DEFAULT_TRAINING_PLAN,
 } from '../data/defaultPlan';
+import { ReminderPrefs } from '../types/push';
+import { ParsedRunRecord } from '../types/runs';
 import {
   AppBackupData,
   DayWorkoutLog,
@@ -23,12 +32,27 @@ import {
   TrainingPlan,
 } from '../types/training';
 import { validateBackupJson, validateTrainingPlanJson } from '../utils/planValidator';
+import {
+  detectTimezone,
+  disablePushReminders,
+  enablePushReminders,
+  getNotificationPermission,
+  getPushSupport,
+  hasVapidKey,
+  sendTestNotification,
+  syncReminderPrefs,
+} from '../utils/pushNotifications';
 
 interface CoachDataTabProps {
   plan: TrainingPlan;
   logs: Record<string, DayWorkoutLog>;
   history: Record<string, ExerciseHistoryEntry>;
   roadmap: RoadmapProgress;
+  runs: ParsedRunRecord[];
+  reminderPrefs: ReminderPrefs;
+  morningBriefingPreview: string;
+  eveningRemainingPreview: string[];
+  onUpdateReminderPrefs: React.Dispatch<React.SetStateAction<ReminderPrefs>>;
   onImportPlan: (newPlan: TrainingPlan) => void;
   onImportBackup: (backup: AppBackupData) => void;
   onResetDefaults: () => void;
@@ -96,6 +120,11 @@ export const CoachDataTab: React.FC<CoachDataTabProps> = ({
   logs,
   history,
   roadmap,
+  runs,
+  reminderPrefs,
+  morningBriefingPreview,
+  eveningRemainingPreview,
+  onUpdateReminderPrefs,
   onImportPlan,
   onImportBackup,
   onResetDefaults,
@@ -107,8 +136,69 @@ export const CoachDataTab: React.FC<CoachDataTabProps> = ({
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushStatus, setPushStatus] = useState<string | null>(null);
+  const [setupDocsOpen, setSetupDocsOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const pushSupport = getPushSupport();
+  const notifPermission = getNotificationPermission();
+  const vapidConfiguredClient = hasVapidKey();
+
+  const updatePrefs = (patch: Partial<ReminderPrefs>) => {
+    onUpdateReminderPrefs((prev) => {
+      const next: ReminderPrefs = { ...prev, ...patch };
+      if (next.enabled && next.endpoint) {
+        void syncReminderPrefs(next);
+      }
+      return next;
+    });
+  };
+
+  const handleTogglePush = async () => {
+    if (pushBusy) return;
+    setPushBusy(true);
+    try {
+      if (reminderPrefs.enabled) {
+        await disablePushReminders(reminderPrefs.endpoint);
+        onUpdateReminderPrefs((prev) => ({
+          ...prev,
+          enabled: false,
+          endpoint: undefined,
+        }));
+        setPushStatus('Push reminders turned off on this device.');
+      } else {
+        const tz = reminderPrefs.timezone || detectTimezone();
+        const nextPrefs: ReminderPrefs = { ...reminderPrefs, timezone: tz };
+        const res = await enablePushReminders(nextPrefs);
+        if (res.status === 'subscribed' || res.status === 'local-only') {
+          onUpdateReminderPrefs((prev) => ({
+            ...prev,
+            enabled: true,
+            timezone: tz,
+            endpoint: res.endpoint ?? prev.endpoint,
+          }));
+        }
+        setPushStatus(res.message);
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    setPushBusy(true);
+    try {
+      const result = await sendTestNotification(reminderPrefs.endpoint, {
+        title: `🏔️ AlpinePrep 2028 (${reminderPrefs.morningTime} & ${reminderPrefs.eveningTime})`,
+        body: `Today: ${morningBriefingPreview}. Left: ${eveningRemainingPreview.length} item${eveningRemainingPreview.length === 1 ? '' : 's'}.`,
+      });
+      setPushStatus(result.message);
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const handleCopyPrompt = async () => {
     try {
@@ -152,6 +242,7 @@ export const CoachDataTab: React.FC<CoachDataTabProps> = ({
       logs,
       history,
       roadmap,
+      runs,
     };
 
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -165,7 +256,7 @@ export const CoachDataTab: React.FC<CoachDataTabProps> = ({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    setBackupStatus('Exported full backup JSON file.');
+    setBackupStatus(`Exported full backup JSON (${runs.length} runs included).`);
     window.setTimeout(() => setBackupStatus(null), 3000);
   };
 
@@ -183,7 +274,10 @@ export const CoachDataTab: React.FC<CoachDataTabProps> = ({
       } else {
         onImportBackup(result.data);
         setImportError(null);
-        setBackupStatus(`Restored backup from ${result.data.exportedAt.slice(0, 10)}.`);
+        const restoredRuns = result.data.runs ? ` + ${result.data.runs.length} runs` : '';
+        setBackupStatus(
+          `Restored backup from ${result.data.exportedAt.slice(0, 10)}${restoredRuns}.`
+        );
       }
     };
     reader.readAsText(file);
@@ -205,6 +299,210 @@ export const CoachDataTab: React.FC<CoachDataTabProps> = ({
 
   return (
     <div className="space-y-4 pb-6">
+      {/* Daily Web Push Reminders (08:00 Morning Plan + 19:00 Unfinished Tasks) */}
+      <section
+        data-testid="daily-reminders-card"
+        className="bg-card border border-glacier/40 rounded-2xl p-4 space-y-3.5"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-glacier/15 border border-glacier/35 flex items-center justify-center shrink-0 mt-0.5">
+              {reminderPrefs.enabled ? (
+                <BellRing className="w-5 h-5 text-alpineEmerald" />
+              ) : (
+                <Bell className="w-5 h-5 text-glacier" />
+              )}
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-white">
+                Daily Reminders (08:00 &amp; 19:00)
+              </h2>
+              <p className="text-xs text-slate-400">
+                Morning briefing of today&apos;s plan + evening unfinished-tasks nudge via free Web Push.
+              </p>
+            </div>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border shrink-0 ${
+              reminderPrefs.enabled
+                ? 'bg-alpineEmerald/15 border-alpineEmerald/40 text-alpineEmerald'
+                : 'bg-obsidian border-borderSubtle text-slate-400'
+            }`}
+          >
+            {reminderPrefs.enabled ? 'ACTIVE' : 'OFF'}
+          </span>
+        </div>
+
+        {/* iOS Safari Home Screen Installation Callout */}
+        <div
+          data-testid="ios-pwa-callout"
+          className={`rounded-xl p-3 border text-xs leading-relaxed flex items-start gap-2.5 ${
+            pushSupport === 'ios-needs-install'
+              ? 'bg-summit/15 border-summit/45 text-amber-100'
+              : 'bg-obsidian border-borderSubtle text-slate-300'
+          }`}
+        >
+          <Smartphone className="w-4 h-4 text-summit shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold text-white">iPhone / iOS Safari (16.4+):</span> Tap{' '}
+            <span className="font-semibold text-summit">Share → Add to Home Screen</span> first,
+            then open AlpinePrep from your Home Screen icon to enable Web Push.
+          </div>
+        </div>
+
+        {/* Enable / Disable Push CTA */}
+        <button
+          type="button"
+          data-testid="enable-push-btn"
+          disabled={pushBusy}
+          onClick={() => void handleTogglePush()}
+          className={`w-full min-h-[48px] px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] ${
+            reminderPrefs.enabled
+              ? 'bg-obsidian border border-alpineEmerald/50 text-alpineEmerald hover:bg-alpineEmerald/10'
+              : 'bg-glacier text-obsidian hover:brightness-110'
+          }`}
+        >
+          {reminderPrefs.enabled ? (
+            <>
+              <BellOff className="w-4 h-4" />
+              <span>Disable Push Reminders</span>
+            </>
+          ) : (
+            <>
+              <BellRing className="w-4 h-4" />
+              <span>Enable Push Reminders</span>
+            </>
+          )}
+        </button>
+
+        {/* Customizable Morning & Evening Times */}
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="bg-obsidian border border-borderSubtle rounded-xl p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] font-bold text-glacier">Morning Plan</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={reminderPrefs.morningEnabled}
+                aria-label="Toggle morning reminder"
+                onClick={() => updatePrefs({ morningEnabled: !reminderPrefs.morningEnabled })}
+                className={`min-h-[44px] px-2.5 rounded-lg border text-[10px] font-mono font-bold transition ${
+                  reminderPrefs.morningEnabled
+                    ? 'bg-glacier/20 border-glacier/50 text-glacier'
+                    : 'bg-card border-borderSubtle text-slate-500'
+                }`}
+              >
+                {reminderPrefs.morningEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <input
+              type="time"
+              aria-label="Morning reminder time"
+              value={reminderPrefs.morningTime}
+              onChange={(e) => updatePrefs({ morningTime: e.target.value || '08:00' })}
+              className="w-full min-h-[44px] px-2.5 rounded-lg bg-card border border-borderSubtle text-white font-mono text-sm focus:border-glacier focus:outline-none"
+            />
+          </div>
+
+          <div className="bg-obsidian border border-borderSubtle rounded-xl p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] font-bold text-summit">Evening Check</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={reminderPrefs.eveningEnabled}
+                aria-label="Toggle evening reminder"
+                onClick={() => updatePrefs({ eveningEnabled: !reminderPrefs.eveningEnabled })}
+                className={`min-h-[44px] px-2.5 rounded-lg border text-[10px] font-mono font-bold transition ${
+                  reminderPrefs.eveningEnabled
+                    ? 'bg-summit/20 border-summit/50 text-summit'
+                    : 'bg-card border-borderSubtle text-slate-500'
+                }`}
+              >
+                {reminderPrefs.eveningEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <input
+              type="time"
+              aria-label="Evening reminder time"
+              value={reminderPrefs.eveningTime}
+              onChange={(e) => updatePrefs({ eveningTime: e.target.value || '19:00' })}
+              className="w-full min-h-[44px] px-2.5 rounded-lg bg-card border border-borderSubtle text-white font-mono text-sm focus:border-glacier focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* Live Morning / Evening Notification Preview */}
+        <div className="bg-obsidian border border-borderSubtle rounded-xl p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
+            <span>ZONE: {reminderPrefs.timezone || 'Europe/Riga'}</span>
+            <span>PERMISSION: {String(notifPermission).toUpperCase()}</span>
+          </div>
+          <div className="text-slate-200">
+            <span className="font-bold text-glacier">{reminderPrefs.morningTime}:</span>{' '}
+            {morningBriefingPreview} + 10-min mobility
+          </div>
+          <div className="text-slate-300">
+            <span className="font-bold text-summit">{reminderPrefs.eveningTime}:</span>{' '}
+            {eveningRemainingPreview.length === 0
+              ? 'All sets & mobility checked — no evening nudge sent!'
+              : `${eveningRemainingPreview.length} item${eveningRemainingPreview.length === 1 ? '' : 's'} left (${eveningRemainingPreview.slice(0, 2).join(' • ')})`}
+          </div>
+        </div>
+
+        {pushStatus && (
+          <div
+            role="status"
+            data-testid="push-status-banner"
+            className="bg-glacier/15 border border-glacier/40 rounded-xl p-2.5 text-xs text-glacier font-medium"
+          >
+            {pushStatus}
+          </div>
+        )}
+
+        <button
+          type="button"
+          data-testid="send-test-push-btn"
+          disabled={pushBusy}
+          onClick={() => void handleSendTestPush()}
+          className="w-full min-h-[44px] px-4 rounded-xl bg-obsidian border border-borderSubtle hover:border-glacier text-xs font-bold text-slate-200 flex items-center justify-center gap-2 transition"
+        >
+          <Send className="w-4 h-4 text-glacier" />
+          <span>Send Test Notification</span>
+        </button>
+
+        {/* Collapsible Vercel + Upstash Setup Reference */}
+        <div className="border-t border-borderSubtle pt-1.5">
+          <button
+            type="button"
+            onClick={() => setSetupDocsOpen((prev) => !prev)}
+            aria-expanded={setupDocsOpen}
+            className="w-full min-h-[44px] flex items-center justify-between text-xs font-semibold text-slate-400 hover:text-white"
+          >
+            <span>
+              Vercel + Upstash Env Vars ({vapidConfiguredClient ? 'VAPID Ready' : 'Client Offline Mode'})
+            </span>
+            {setupDocsOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+          {setupDocsOpen && (
+            <div className="bg-obsidian border border-borderSubtle rounded-xl p-3 mt-1 space-y-1.5 text-[11px] font-mono text-slate-300">
+              <div className="text-slate-400 font-sans">
+                100% free tier: generate keys via <code className="text-glacier">npm run vapid:generate</code> and set in Vercel Project Settings:
+              </div>
+              <div>VITE_VAPID_PUBLIC_KEY=...</div>
+              <div>VAPID_PUBLIC_KEY=...</div>
+              <div>VAPID_PRIVATE_KEY=...</div>
+              <div>VAPID_SUBJECT=mailto:you@example.com</div>
+              <div>UPSTASH_REDIS_REST_URL=...</div>
+              <div>UPSTASH_REDIS_REST_TOKEN=...</div>
+              <div className="text-slate-400 font-sans pt-1">
+                Crons configured in <code className="text-summit">vercel.json</code>: <code className="text-glacier">0 6 * * *</code> (08:00 EET) &amp; <code className="text-glacier">0 17 * * *</code> (19:00 EET). App continues 100% offline even when unconfigured.
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Athlete Profile Snapshot */}
       <section className="bg-card border border-borderSubtle rounded-2xl p-4 space-y-2.5">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-glacier">

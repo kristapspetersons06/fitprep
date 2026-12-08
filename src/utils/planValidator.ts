@@ -1,4 +1,5 @@
 import { resolveExerciseMetadata } from '../data/defaultPlan';
+import { ParsedRunRecord } from '../types/runs';
 import {
   AppBackupData,
   DAY_ORDER,
@@ -337,6 +338,16 @@ export function validateBackupJson(rawInput: string): ValidationResult<AppBackup
       }
     : { activePhaseId: 'phase-1', completedMilestones: [] };
 
+  const validRuns = Array.isArray(parsed.runs)
+    ? parsed.runs.filter(
+        (item): item is ParsedRunRecord =>
+          isRecord(item) &&
+          typeof item.id === 'string' &&
+          typeof item.startTimestamp === 'string' &&
+          typeof item.distanceKm === 'number'
+      )
+    : undefined;
+
   return {
     ok: true,
     data: {
@@ -347,6 +358,7 @@ export function validateBackupJson(rawInput: string): ValidationResult<AppBackup
       logs: parsed.logs as AppBackupData['logs'],
       history: parsed.history as AppBackupData['history'],
       roadmap,
+      ...(validRuns !== undefined ? { runs: validRuns } : {}),
     },
     errors: [],
   };
