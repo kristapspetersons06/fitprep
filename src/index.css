@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    background-color: #0B0F14;
+    color: #F1F5F9;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  body {
+    background-color: #0B0F14;
+    min-height: 100vh;
+    overscroll-behavior-y: contain;
+  }
+
+  /* Prevent iOS Safari zoom on input focus while keeping 44px+ touch ergonomics */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+/* Subtle horizontal scrollbars for day selector pills */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Safe area padding for notched iOS/Android standalone PWAs */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
